@@ -103,6 +103,7 @@ private object LibraryTuning {
     const val SpringDamping = 0.82f
     val ChipHeight = 42.dp
     val ChipBorderWidth = 1.dp
+    val ChipHorizontalPadding = 25.dp
     val PageHorizontalPadding = 20.dp
 
     val RowHeight = 86.dp
@@ -541,7 +542,7 @@ fun AspireLibraryScreen(onBack: () -> Unit, onOpenNowPlaying: () -> Unit = {}, t
                                 val lower = pagePosition.toInt()
                                 val upper = (lower + 1).coerceAtMost(tabNames.lastIndex)
                                 val fraction = pagePosition - lower
-                                translationX = with(density) { LibraryTuning.PageHorizontalPadding.toPx() } +
+                                translationX = with(density) { LibraryTuning.ChipHorizontalPadding.toPx() } +
                                     chipPositions[lower] +
                                     (chipPositions[upper] - chipPositions[lower]) * fraction
                                 val width = chipWidths[lower] +
@@ -555,7 +556,7 @@ fun AspireLibraryScreen(onBack: () -> Unit, onOpenNowPlaying: () -> Unit = {}, t
 
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.padding(horizontal = LibraryTuning.PageHorizontalPadding)
+                        modifier = Modifier.padding(horizontal = LibraryTuning.ChipHorizontalPadding)
                     ) {
                         tabNames.forEachIndexed { index, name ->
                             Box(
@@ -636,7 +637,7 @@ fun AspireLibraryScreen(onBack: () -> Unit, onOpenNowPlaying: () -> Unit = {}, t
                 LaunchedEffect(pagerState.currentPage, chipPositions.toList(), chipWidths.toList(), viewportPx) {
                     val index = pagerState.currentPage
                     if (chipWidths[index] > 0f) {
-                        val center = with(density) { LibraryTuning.PageHorizontalPadding.toPx() } +
+                        val center = with(density) { LibraryTuning.ChipHorizontalPadding.toPx() } +
                             chipPositions[index] + chipWidths[index] / 2f
                         val target = (center - viewportPx / 2f).coerceAtLeast(0f).toInt()
                         if (animationsEnabled(context)) chipScrollState.animateScrollTo(target)
