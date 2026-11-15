@@ -415,7 +415,12 @@ fun AspireLibraryScreen(onBack: () -> Unit, onOpenNowPlaying: () -> Unit = {}, t
     LaunchedEffect(pagerState.currentPage) { tab = tabNames[pagerState.currentPage] }
     LaunchedEffect(tab) {
         val target = tabNames.indexOf(tab)
-        if (target >= 0 && target != pagerState.currentPage) pagerState.animateScrollToPage(target)
+        if (target >= 0 && target != pagerState.currentPage) {
+            pagerState.animateScrollToPage(
+                target,
+                animationSpec = tween(LibraryTuning.TabAnimationMs)
+            )
+        }
     }
     LaunchedEffect(Unit) {
         if (!allowed) {
@@ -536,7 +541,8 @@ fun AspireLibraryScreen(onBack: () -> Unit, onOpenNowPlaying: () -> Unit = {}, t
                                 val lower = pagePosition.toInt()
                                 val upper = (lower + 1).coerceAtMost(tabNames.lastIndex)
                                 val fraction = pagePosition - lower
-                                translationX = chipPositions[lower] +
+                                translationX = with(density) { LibraryTuning.PageHorizontalPadding.toPx() } +
+                                    chipPositions[lower] +
                                     (chipPositions[upper] - chipPositions[lower]) * fraction
                                 val width = chipWidths[lower] +
                                     (chipWidths[upper] - chipWidths[lower]) * fraction
@@ -630,7 +636,8 @@ fun AspireLibraryScreen(onBack: () -> Unit, onOpenNowPlaying: () -> Unit = {}, t
                 LaunchedEffect(pagerState.currentPage, chipPositions.toList(), chipWidths.toList(), viewportPx) {
                     val index = pagerState.currentPage
                     if (chipWidths[index] > 0f) {
-                        val center = chipPositions[index] + chipWidths[index] / 2f
+                        val center = with(density) { LibraryTuning.PageHorizontalPadding.toPx() } +
+                            chipPositions[index] + chipWidths[index] / 2f
                         val target = (center - viewportPx / 2f).coerceAtLeast(0f).toInt()
                         if (animationsEnabled(context)) chipScrollState.animateScrollTo(target)
                         else chipScrollState.scrollTo(target)
