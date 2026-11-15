@@ -251,12 +251,6 @@ private object LibraryData {
         }
 
         val assignedIds = groups.values.flatMapTo(HashSet()) { it.second }
-        val result = groups.map { (nameKey, pair) ->
-            val displayName = songs.firstOrNull { false }?.artist ?: nameKey
-            GenreItem(pair.first, displayName, pair.second.size, pair.second.toSet())
-        }.toMutableList()
-
-        // Keep provider display names (including their original capitalization).
         val displayNames = HashMap<String, String>()
         context.contentResolver.query(
             Audio.Genres.EXTERNAL_CONTENT_URI,
@@ -271,9 +265,14 @@ private object LibraryData {
                 if (name.isNotBlank()) displayNames[name.lowercase(Locale.ROOT)] = name
             }
         }
-        val normalized = result.map { item ->
-            val key = groups.entries.firstOrNull { it.value.first == item.id }?.key
-            if (key == null) item else item.copy(name = displayNames[key] ?: key.replaceFirstChar { it.uppercase() })
+
+        val normalized = groups.map { (nameKey, pair) ->
+            GenreItem(
+                pair.first,
+                displayNames[nameKey] ?: nameKey.replaceFirstChar { it.uppercase() },
+                pair.second.size,
+                pair.second.toSet()
+            )
         }.filter { it.count > 0 }.toMutableList()
 
         val unknownIds = libraryIds - assignedIds
@@ -607,7 +606,8 @@ fun AspireLibraryScreen(onBack: () -> Unit, onOpenNowPlaying: () -> Unit = {}, t
                                         modifier = Modifier.graphicsLayer {
                                             val pagePosition = pagerState.currentPage +
                                                 pagerState.currentPageOffsetFraction
-                                            alpha = (1f - abs(pagePosition - index)).coerceIn(0f, 1f)
+                                            val selectedFraction = (1f - abs(pagePosition - index)).coerceIn(0f, 1f)
+                                            alpha = 1f - selectedFraction
                                         }
                                     )
                                     Text(
