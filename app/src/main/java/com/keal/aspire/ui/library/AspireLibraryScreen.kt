@@ -379,6 +379,10 @@ fun AspireLibraryScreen(onBack: () -> Unit, onOpenNowPlaying: () -> Unit = {}, t
     }
 
 
+    val hasDetail = selectedAlbum != null || selectedArtist != null || selectedGenre != null
+    fun clearDetail() { selectedAlbum = null; selectedArtist = null; selectedGenre = null }
+    BackHandler(enabled = hasDetail) { clearDetail() }
+
     LaunchedEffect(listState) {
         snapshotFlow { listState.firstVisibleItemIndex }
             .collect { AspireLibraryScrollMemory.firstVisibleIndex = it }
@@ -402,9 +406,6 @@ fun AspireLibraryScreen(onBack: () -> Unit, onOpenNowPlaying: () -> Unit = {}, t
                 decorationBox = { inner -> if (query.isEmpty()) Text("Search songs, albums, artists", color = Ink.Grey); inner() }
             )
         }
-        val hasDetail = selectedAlbum != null || selectedArtist != null || selectedGenre != null
-    fun clearDetail() { selectedAlbum = null; selectedArtist = null; selectedGenre = null }
-    BackHandler(enabled = hasDetail) { clearDetail() }
     val title = when {
             selectedAlbum != null -> albums.firstOrNull { it.id == selectedAlbum }?.name ?: "Album"
             selectedArtist != null -> selectedArtist!!
