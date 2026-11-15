@@ -388,7 +388,7 @@ fun AspireLibraryScreen(onBack: () -> Unit, onOpenNowPlaying: () -> Unit = {}, t
         .windowInsetsPadding(WindowInsets.statusBars)
         .windowInsetsPadding(WindowInsets.navigationBars)) {
         Row(Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 25.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("‹", color = Ink.White, fontSize = 42.sp, modifier = Modifier.clickable(onClick = onBack))
+            Text("‹", color = Ink.White, fontSize = 42.sp, modifier = Modifier.clickable { if (hasDetail) clearDetail() else onBack() })
             Spacer(Modifier.weight(1f))
             Text("⌕", color = Ink.White, fontSize = 34.sp, modifier = Modifier.clickable { searching = !searching }.padding(horizontal = 14.dp))
             Text("⋮", color = Ink.White, fontSize = 29.sp, modifier = Modifier.clickable { tab = "Songs" })
