@@ -76,6 +76,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
@@ -96,10 +98,16 @@ import kotlin.math.abs
 private object AspireLibraryScrollMemory { var firstVisibleIndex: Int = 0 }
 
 private object LibraryTuning {
+    const val TabAnimationMs = 300
+    const val SpringStiffness = 420f
+    const val SpringDamping = 0.82f
+    val ChipHeight = 42.dp
+    val ChipBorderWidth = 1.dp
+    val PageHorizontalPadding = 20.dp
+
     val RowHeight = 86.dp
     val ArtSize = 56.dp
     val ArtRadius = 11.dp
-    val ChipHeight = 42.dp
     val AlphabetFontSize = 11.sp
     val TopFadeHeight = 48.dp
     val BottomFadeHeight = 64.dp
@@ -111,15 +119,12 @@ private object LibraryTuning {
     val SongListTopPadding = 8.dp
     val SongListBottomPadding = 88.dp
     val ArtThumbnailSize = 112
-    const val TabAnimationMs = 200
     const val AlphabetIdleMs = 2_000L
     const val BubbleReleaseMs = 400L
     const val RowStaggerMs = 20L
     const val RowEntranceMs = 220
     const val RowEntranceTotalMs = 360
     const val HapticMs = 10L
-    const val SpringStiffness = 420f
-    const val SpringDamping = 0.78f
 }
 
 private object Ink {
@@ -171,23 +176,111 @@ private object LibraryData {
         list
     }
 
-    suspend fun genres(context: Context): List<GenreItem> = withContext(Dispatchers.IO) {
-        val result = ArrayList<GenreItem>()
-        context.contentResolver.query(Audio.Genres.EXTERNAL_CONTENT_URI, arrayOf(Audio.Genres._ID, Audio.Genres.NAME), null, null, Audio.Genres.NAME + " COLLATE NOCASE ASC")?.use { c ->
-            val idCol = c.getColumnIndexOrThrow(Audio.Genres._ID)
-            val nameCol = c.getColumnIndexOrThrow(Audio.Genres.NAME)
-            while (c.moveToNext()) {
-                val id = c.getLong(idCol)
+    suspend fun genres(context: Context, songs: List<AspireSong>): List<GenreItem> = withContext(Dispatchers.IO) {
+        val libraryIds = songs.asSequence().map { it.id }.toHashSet()
+        val groups = LinkedHashMap<String, Pair<Long, LinkedHashSet<Long>>>()
+
+        // MediaStore's genre provider is the canonical source on all supported Android versions.
+        context.contentResolver.query(
+            Audio.Genres.EXTERNAL_CONTENT_URI,
+            arrayOf(Audio.Genres._ID, Audio.Genres.NAME),
+            null,
+            null,
+            Audio.Genres.NAME + " COLLATE NOCASE ASC"
+        )?.use { cursor ->
+            val idColumn = cursor.getColumnIndexOrThrow(Audio.Genres._ID)
+            val nameColumn = cursor.getColumnIndexOrThrow(Audio.Genres.NAME)
+            while (cursor.moveToNext()) {
+                val genreId = cursor.getLong(idColumn)
+                val name = cursor.getString(nameColumn)?.trim().orEmpty()
+                if (name.isBlank() || name.equals("Unknown", ignoreCase = true)) continue
+
                 val ids = LinkedHashSet<Long>()
-                val members = Audio.Genres.Members.getContentUri("external", id)
-                context.contentResolver.query(members, arrayOf(Audio.Genres.Members.AUDIO_ID), null, null, null)?.use { m ->
-                    val audioId = m.getColumnIndexOrThrow(Audio.Genres.Members.AUDIO_ID)
-                    while (m.moveToNext()) ids.add(m.getLong(audioId))
+                val membersUri = Audio.Genres.Members.getContentUri("external", genreId)
+                context.contentResolver.query(
+                    membersUri,
+                    arrayOf(Audio.Genres.Members.AUDIO_ID),
+                    null,
+                    null,
+                    null
+                )?.use { members ->
+                    val audioIdColumn = members.getColumnIndexOrThrow(Audio.Genres.Members.AUDIO_ID)
+                    while (members.moveToNext()) {
+                        val audioId = members.getLong(audioIdColumn)
+                        if (audioId in libraryIds) ids.add(audioId)
+                    }
                 }
-                result.add(GenreItem(id, c.getString(nameCol) ?: "Unknown", ids.size, ids))
+                if (ids.isNotEmpty()) {
+                    val key = name.lowercase(Locale.ROOT)
+                    val existing = groups[key]
+                    if (existing == null) groups[key] = genreId to ids
+                    else existing.second.addAll(ids)
+                }
             }
         }
-        result
+
+        // Android 11+ exposes a genre value on the audio row on providers that populate it.
+        // Merge it with the genre-members provider above; unsupported providers simply fall back.
+        if (Build.VERSION.SDK_INT >= 30) {
+            runCatching {
+                context.contentResolver.query(
+                    Audio.Media.EXTERNAL_CONTENT_URI,
+                    arrayOf(Audio.Media._ID, Audio.Media.GENRE),
+                    "${Audio.Media.IS_MUSIC} != 0",
+                    null,
+                    null
+                )?.use { cursor ->
+                    val idColumn = cursor.getColumnIndexOrThrow(Audio.Media._ID)
+                    val genreColumn = cursor.getColumnIndexOrThrow(Audio.Media.GENRE)
+                    while (cursor.moveToNext()) {
+                        val songId = cursor.getLong(idColumn)
+                        if (songId !in libraryIds) continue
+                        val name = cursor.getString(genreColumn)?.trim().orEmpty()
+                        if (name.isBlank() || name.equals("Unknown", ignoreCase = true)) continue
+                        val key = name.lowercase(Locale.ROOT)
+                        val existing = groups[key]
+                        if (existing != null) {
+                            existing.second.add(songId)
+                        } else {
+                            val stableId = -1L - (key.hashCode().toLong() and 0x7fffffffL)
+                            groups[key] = stableId to linkedSetOf(songId)
+                        }
+                    }
+                }
+            }
+        }
+
+        val assignedIds = groups.values.flatMapTo(HashSet()) { it.second }
+        val result = groups.map { (nameKey, pair) ->
+            val displayName = songs.firstOrNull { false }?.artist ?: nameKey
+            GenreItem(pair.first, displayName, pair.second.size, pair.second.toSet())
+        }.toMutableList()
+
+        // Keep provider display names (including their original capitalization).
+        val displayNames = HashMap<String, String>()
+        context.contentResolver.query(
+            Audio.Genres.EXTERNAL_CONTENT_URI,
+            arrayOf(Audio.Genres.NAME),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            val nameColumn = cursor.getColumnIndexOrThrow(Audio.Genres.NAME)
+            while (cursor.moveToNext()) {
+                val name = cursor.getString(nameColumn)?.trim().orEmpty()
+                if (name.isNotBlank()) displayNames[name.lowercase(Locale.ROOT)] = name
+            }
+        }
+        val normalized = result.map { item ->
+            val key = groups.entries.firstOrNull { it.value.first == item.id }?.key
+            if (key == null) item else item.copy(name = displayNames[key] ?: key.replaceFirstChar { it.uppercase() })
+        }.filter { it.count > 0 }.toMutableList()
+
+        val unknownIds = libraryIds - assignedIds
+        if (unknownIds.isNotEmpty()) {
+            normalized.add(GenreItem(Long.MIN_VALUE, "Unknown", unknownIds.size, unknownIds))
+        }
+        normalized.sortedBy { it.name.lowercase(Locale.ROOT) }
     }
 }
 
@@ -309,7 +402,7 @@ fun AspireLibraryScreen(onBack: () -> Unit, onOpenNowPlaying: () -> Unit = {}, t
         scope.launch {
             loading = true
             songs = LibraryData.loadSongs(context)
-            genres = LibraryData.genres(context)
+            genres = LibraryData.genres(context, songs)
             loading = false
         }
     }
@@ -427,37 +520,81 @@ fun AspireLibraryScreen(onBack: () -> Unit, onOpenNowPlaying: () -> Unit = {}, t
             BoxWithConstraints(Modifier.fillMaxWidth().padding(bottom = 22.dp)) {
                 val density = androidx.compose.ui.platform.LocalDensity.current
                 val viewportPx = with(density) { maxWidth.toPx() }
-                Box(Modifier.fillMaxWidth().height(LibraryTuning.ChipHeight).horizontalScroll(chipScrollState)) {
+                Box(
+                    Modifier.fillMaxWidth()
+                        .height(LibraryTuning.ChipHeight)
+                        .horizontalScroll(chipScrollState)
+                ) {
                     val baseWidth = chipWidths.firstOrNull()?.coerceAtLeast(1f) ?: 1f
                     Box(
                         Modifier.align(Alignment.CenterStart)
                             .width(with(density) { baseWidth.toDp() })
                             .height(LibraryTuning.ChipHeight)
                             .graphicsLayer {
-                                val pagePosition = (pagerState.currentPage - pagerState.currentPageOffsetFraction).coerceIn(0f, (tabNames.size - 1).toFloat())
+                                val pagePosition = (
+                                    pagerState.currentPage + pagerState.currentPageOffsetFraction
+                                ).coerceIn(0f, (tabNames.size - 1).toFloat())
                                 val lower = pagePosition.toInt()
                                 val upper = (lower + 1).coerceAtMost(tabNames.lastIndex)
                                 val fraction = pagePosition - lower
-                                val x = with(density) { 25.dp.toPx() } + chipPositions[lower] + (chipPositions[upper] - chipPositions[lower]) * fraction
-                                val width = chipWidths[lower] + (chipWidths[upper] - chipWidths[lower]) * fraction
-                                translationX = x
+                                translationX = chipPositions[lower] +
+                                    (chipPositions[upper] - chipPositions[lower]) * fraction
+                                val width = chipWidths[lower] +
+                                    (chipWidths[upper] - chipWidths[lower]) * fraction
                                 scaleX = width / baseWidth
                                 transformOrigin = TransformOrigin(0f, 0.5f)
                             }
                             .clip(CircleShape)
                             .background(Ink.White)
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(horizontal = 25.dp)) {
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(horizontal = LibraryTuning.PageHorizontalPadding)
+                    ) {
                         tabNames.forEachIndexed { index, name ->
                             Box(
                                 Modifier.height(LibraryTuning.ChipHeight)
                                     .onGloballyPositioned { coordinates ->
                                         val x = coordinates.positionInParent().x
                                         val width = coordinates.size.width.toFloat()
-                                        if (kotlin.math.abs(chipPositions[index] - x) > 0.5f) chipPositions[index] = x
-                                        if (kotlin.math.abs(chipWidths[index] - width) > 0.5f) chipWidths[index] = width
+                                        if (abs(chipPositions[index] - x) > 0.5f) chipPositions[index] = x
+                                        if (abs(chipWidths[index] - width) > 0.5f) chipWidths[index] = width
                                     }
-                                    .aspirePressable { scope.launch { if (animationsEnabled(context)) pagerState.animateScrollToPage(index) else pagerState.scrollToPage(index) } }
+                                    .drawBehind {
+                                        val pagePosition = (
+                                            pagerState.currentPage + pagerState.currentPageOffsetFraction
+                                        ).coerceIn(0f, (tabNames.size - 1).toFloat())
+                                        val selectedFraction = (1f - abs(pagePosition - index)).coerceIn(0f, 1f)
+                                        val unselectedAlpha = 1f - selectedFraction
+                                        val corner = androidx.compose.ui.geometry.CornerRadius(size.height / 2f)
+                                        drawRoundRect(
+                                            color = Ink.Surface.copy(alpha = unselectedAlpha),
+                                            cornerRadius = corner
+                                        )
+                                        drawRoundRect(
+                                            color = Ink.Border.copy(alpha = unselectedAlpha),
+                                            cornerRadius = corner,
+                                            style = androidx.compose.ui.graphics.drawscope.Stroke(
+                                                width = LibraryTuning.ChipBorderWidth.toPx()
+                                            )
+                                        )
+                                    }
+                                    .clickable {
+                                        scope.launch {
+                                            if (animationsEnabled(context)) {
+                                                pagerState.animateScrollToPage(
+                                                    index,
+                                                    animationSpec = androidx.compose.animation.core.spring(
+                                                        stiffness = LibraryTuning.SpringStiffness,
+                                                        dampingRatio = LibraryTuning.SpringDamping
+                                                    )
+                                                )
+                                            } else {
+                                                pagerState.scrollToPage(index)
+                                            }
+                                        }
+                                    }
                                     .padding(horizontal = 19.dp),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -468,8 +605,9 @@ fun AspireLibraryScreen(onBack: () -> Unit, onOpenNowPlaying: () -> Unit = {}, t
                                         fontSize = 15.sp,
                                         fontWeight = FontWeight.Medium,
                                         modifier = Modifier.graphicsLayer {
-                                            val pagePosition = pagerState.currentPage - pagerState.currentPageOffsetFraction
-                                            alpha = kotlin.math.abs(pagePosition - index).coerceIn(0f, 1f)
+                                            val pagePosition = pagerState.currentPage +
+                                                pagerState.currentPageOffsetFraction
+                                            alpha = (1f - abs(pagePosition - index)).coerceIn(0f, 1f)
                                         }
                                     )
                                     Text(
@@ -478,8 +616,9 @@ fun AspireLibraryScreen(onBack: () -> Unit, onOpenNowPlaying: () -> Unit = {}, t
                                         fontSize = 15.sp,
                                         fontWeight = FontWeight.Medium,
                                         modifier = Modifier.graphicsLayer {
-                                            val pagePosition = pagerState.currentPage - pagerState.currentPageOffsetFraction
-                                            alpha = (1f - kotlin.math.abs(pagePosition - index)).coerceIn(0f, 1f)
+                                            val pagePosition = pagerState.currentPage +
+                                                pagerState.currentPageOffsetFraction
+                                            alpha = (1f - abs(pagePosition - index)).coerceIn(0f, 1f)
                                         }
                                     )
                                 }
@@ -487,12 +626,14 @@ fun AspireLibraryScreen(onBack: () -> Unit, onOpenNowPlaying: () -> Unit = {}, t
                         }
                     }
                 }
+
                 LaunchedEffect(pagerState.currentPage, chipPositions.toList(), chipWidths.toList(), viewportPx) {
                     val index = pagerState.currentPage
                     if (chipWidths[index] > 0f) {
                         val center = chipPositions[index] + chipWidths[index] / 2f
                         val target = (center - viewportPx / 2f).coerceAtLeast(0f).toInt()
-                        if (animationsEnabled(context)) chipScrollState.animateScrollTo(target) else chipScrollState.scrollTo(target)
+                        if (animationsEnabled(context)) chipScrollState.animateScrollTo(target)
+                        else chipScrollState.scrollTo(target)
                     }
                 }
             }
@@ -512,59 +653,164 @@ fun AspireLibraryScreen(onBack: () -> Unit, onOpenNowPlaying: () -> Unit = {}, t
                 else -> HorizontalPager(
                     state = pagerState,
                     beyondViewportPageCount = 1,
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier.fillMaxSize().clipToBounds()
                 ) { page ->
                     Box(
-                        Modifier.fillMaxSize().graphicsLayer {
-                            val pageOffset = page - (pagerState.currentPage - pagerState.currentPageOffsetFraction)
-                            translationX = -pageOffset * size.width * 0.20f
-                            alpha = 1f - kotlin.math.abs(pageOffset).coerceIn(0f, 1f) * 0.12f
-                        }
+                        Modifier.fillMaxSize()
+                            .clipToBounds()
+                            .background(Ink.Background)
                     ) {
                         when (page) {
-                            0 -> if (filtered.isEmpty()) EmptyResults(::scan) else Row(Modifier.fillMaxSize()) {
-                                SongResults(
-                                    filtered, listState, entranceProgress,
-                                    currentSong = playingId,
-                                    onPlay = { song -> AspirePlaybackController.play(context, songs, song); onOpenNowPlaying() },
-                                    onMenu = { menuSong = it },
-                                    modifier = Modifier.weight(1f)
-                                )
-                                AlphabetIndex(songs = filtered, state = listState, index = index, onLetter = jumpToLetter)
+                            0 -> {
+                                if (filtered.isEmpty()) {
+                                    EmptyResults(::scan)
+                                } else {
+                                    Row(Modifier.fillMaxSize().clipToBounds()) {
+                                        SongResults(
+                                            filtered,
+                                            listState,
+                                            entranceProgress,
+                                            currentSong = playingId,
+                                            onPlay = { song ->
+                                                AspirePlaybackController.play(context, songs, song)
+                                                onOpenNowPlaying()
+                                            },
+                                            onMenu = { menuSong = it },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        AlphabetIndex(
+                                            songs = filtered,
+                                            state = listState,
+                                            index = index,
+                                            onLetter = jumpToLetter
+                                        )
+                                    }
+                                }
                             }
+
                             1 -> LazyVerticalGrid(
                                 columns = GridCells.Fixed(2),
                                 state = albumsGridState,
-                                contentPadding = PaddingValues(horizontal = 24.dp, vertical = 6.dp),
+                                modifier = Modifier.fillMaxSize().clipToBounds(),
+                                contentPadding = PaddingValues(
+                                    horizontal = LibraryTuning.PageHorizontalPadding,
+                                    vertical = 6.dp
+                                ),
                                 horizontalArrangement = Arrangement.spacedBy(18.dp),
                                 verticalArrangement = Arrangement.spacedBy(20.dp)
                             ) {
-                                items(albums.filter { query.isBlank() || it.name.contains(query, true) || it.artist.contains(query, true) }, key = { it.id }) { album ->
+                                items(
+                                    albums.filter {
+                                        query.isBlank() || it.name.contains(query, true) ||
+                                            it.artist.contains(query, true)
+                                    },
+                                    key = { it.id }
+                                ) { album ->
                                     Column(Modifier.aspirePressable { selectedAlbum = album.id }) {
-                                        ArtworkImage(album.art, Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(14.dp)), targetSizeDp = 240.dp)
-                                        Text(album.name, color = Ink.White, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 8.dp))
-                                        Text(album.artist, color = Ink.Grey, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        ArtworkImage(
+                                            album.art,
+                                            Modifier.fillMaxWidth().aspectRatio(1f)
+                                                .clip(RoundedCornerShape(14.dp)),
+                                            targetSizeDp = 240.dp
+                                        )
+                                        Text(
+                                            album.name,
+                                            color = Ink.White,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(top = 8.dp)
+                                        )
+                                        Text(
+                                            album.artist,
+                                            color = Ink.Grey,
+                                            fontSize = 13.sp,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                     }
                                 }
                             }
-                            2 -> LazyColumn(state = artistsListState) {
-                                items(artists.filter { query.isBlank() || it.name.contains(query, true) }, key = { it.name }) { artist ->
-                                    Row(Modifier.fillMaxWidth().height(76.dp).aspirePressable { selectedArtist = artist.name }.padding(horizontal = 26.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        Box(Modifier.size(48.dp).clip(CircleShape).background(Ink.Surface), contentAlignment = Alignment.Center) {
-                                            ArtworkImage(artist.artwork, Modifier.fillMaxSize().clip(CircleShape), targetSizeDp = 48.dp)
+
+                            2 -> LazyColumn(
+                                state = artistsListState,
+                                modifier = Modifier.fillMaxSize().clipToBounds(),
+                                contentPadding = PaddingValues(vertical = 4.dp)
+                            ) {
+                                items(
+                                    artists.filter { query.isBlank() || it.name.contains(query, true) },
+                                    key = { it.name }
+                                ) { artist ->
+                                    Row(
+                                        Modifier.fillMaxWidth()
+                                            .height(76.dp)
+                                            .aspirePressable { selectedArtist = artist.name }
+                                            .padding(horizontal = LibraryTuning.PageHorizontalPadding),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box(
+                                            Modifier.size(48.dp).clip(CircleShape).background(Ink.Surface),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            ArtworkImage(
+                                                artist.artwork,
+                                                Modifier.fillMaxSize().clip(CircleShape),
+                                                targetSizeDp = 48.dp
+                                            )
                                         }
-                                        Column(Modifier.padding(start = 14.dp)) {
-                                            Text(artist.name, color = Ink.White, fontWeight = FontWeight.Medium)
-                                            Text("${artist.count} songs", color = Ink.Grey, fontSize = 13.sp)
+                                        Column(
+                                            Modifier.weight(1f).padding(start = 14.dp, end = 4.dp),
+                                            verticalArrangement = Arrangement.Center
+                                        ) {
+                                            Text(
+                                                artist.name,
+                                                color = Ink.White,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                "${artist.count} ${if (artist.count == 1) "song" else "songs"}",
+                                                color = Ink.Grey,
+                                                fontSize = 13.sp,
+                                                maxLines = 1
+                                            )
                                         }
                                     }
                                 }
                             }
-                            else -> LazyColumn(state = genresListState) {
-                                items(genres.filter { query.isBlank() || it.name.contains(query, true) }, key = { it.id }) { genre ->
-                                    Row(Modifier.fillMaxWidth().height(64.dp).aspirePressable { selectedGenre = genre }.padding(horizontal = 26.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        Text(genre.name, color = Ink.White, modifier = Modifier.weight(1f))
-                                        Text("${genre.count} songs", color = Ink.Grey, fontSize = 13.sp)
+
+                            else -> LazyColumn(
+                                state = genresListState,
+                                modifier = Modifier.fillMaxSize().clipToBounds(),
+                                contentPadding = PaddingValues(vertical = 4.dp)
+                            ) {
+                                items(
+                                    genres.filter {
+                                        it.count > 0 && (query.isBlank() || it.name.contains(query, true))
+                                    },
+                                    key = { it.id }
+                                ) { genre ->
+                                    Row(
+                                        Modifier.fillMaxWidth()
+                                            .height(64.dp)
+                                            .aspirePressable { selectedGenre = genre }
+                                            .padding(horizontal = LibraryTuning.PageHorizontalPadding),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            genre.name,
+                                            color = Ink.White,
+                                            modifier = Modifier.weight(1f).padding(end = 12.dp),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            "${genre.count} ${if (genre.count == 1) "song" else "songs"}",
+                                            color = Ink.Grey,
+                                            fontSize = 13.sp,
+                                            maxLines = 1
+                                        )
                                     }
                                 }
                             }
