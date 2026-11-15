@@ -18,6 +18,7 @@ import android.provider.MediaStore
 import android.provider.MediaStore.Audio
 import android.widget.Toast
 import android.util.LruCache
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.result.IntentSenderRequest
@@ -401,7 +402,10 @@ fun AspireLibraryScreen(onBack: () -> Unit, onOpenNowPlaying: () -> Unit = {}, t
                 decorationBox = { inner -> if (query.isEmpty()) Text("Search songs, albums, artists", color = Ink.Grey); inner() }
             )
         }
-        val title = when {
+        val hasDetail = selectedAlbum != null || selectedArtist != null || selectedGenre != null
+    fun clearDetail() { selectedAlbum = null; selectedArtist = null; selectedGenre = null }
+    BackHandler(enabled = hasDetail) { clearDetail() }
+    val title = when {
             selectedAlbum != null -> albums.firstOrNull { it.id == selectedAlbum }?.name ?: "Album"
             selectedArtist != null -> selectedArtist!!
             selectedGenre != null -> selectedGenre!!.name
